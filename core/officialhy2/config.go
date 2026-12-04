@@ -81,6 +81,9 @@ func (n *Node) buildConfig(info *panel.NodeInfo) (*server.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n.audit != nil {
+		outbound = n.audit.wrap(n.tag, n.auth, outbound)
+	}
 	conn, err := n.getConn(info)
 	if err != nil {
 		return nil, err

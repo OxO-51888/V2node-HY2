@@ -21,6 +21,7 @@ type Manager struct {
 	nodes  map[string]*Node
 	logger *zap.Logger
 	unlock *conf.UnlockConfig
+	audit  *temporaryAudit
 	mu     sync.RWMutex
 }
 
@@ -32,6 +33,7 @@ type Node struct {
 	events    *eventLogger
 	traffic   *trafficLogger
 	unlock    *conf.UnlockConfig
+	audit     *temporaryAudit
 	serverMu  sync.Mutex
 	stopCh    chan struct{}
 	serveDone chan struct{}
@@ -48,10 +50,16 @@ func New(unlock *conf.UnlockConfig) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	audit, err := temporaryAuditFromEnv()
+	if err != nil {
+		// An audit failure must never prevent the proxy from starting.
+		log.WithError(err).Warn("Temporary audit disabled")
+	}
 	return &Manager{
 		nodes:  make(map[string]*Node),
 		logger: logger,
 		unlock: unlock,
+		audit:  audit,
 	}, nil
 }
 
@@ -85,6 +93,7 @@ func (m *Manager) AddNode(tag string, info *panel.NodeInfo) error {
 		tag:    tag,
 		auth:   &Authenticator{users: make(map[string]int)},
 		unlock: m.unlock,
+		audit:  m.audit,
 		events: &eventLogger{
 			tag:                  tag,
 			tagPrefix:            tagPrefix,
@@ -145,6 +154,9 @@ func (m *Manager) Close() error {
 				closeErr = fmt.Errorf("close hysteria2 node %s: %w", tag, err)
 			}
 		}
+	}
+	if m.audit != nil {
+		m.audit.close()
 	}
 	return closeErr
 }

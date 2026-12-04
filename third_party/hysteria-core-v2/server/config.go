@@ -185,6 +185,11 @@ type UDPConn interface {
 
 type defaultOutbound struct{}
 
+// NewDefaultOutbound allows optional decorators to preserve the built-in path.
+func NewDefaultOutbound() Outbound {
+	return &defaultOutbound{}
+}
+
 var defaultOutboundDialer = net.Dialer{
 	Timeout: 10 * time.Second,
 }
