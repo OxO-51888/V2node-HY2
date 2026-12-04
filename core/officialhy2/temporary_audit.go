@@ -37,18 +37,20 @@ type temporaryAuditConfig struct {
 	MaxBytes  int64                       `json:"max_bytes"`
 	Scopes    []temporaryAuditScope       `json:"scopes"`
 	Remote    *temporaryAuditRemoteConfig `json:"remote,omitempty"`
+	Capture   bool                        `json:"capture,omitempty"`
 }
 
 // Records describe connection attempts, not page views or decrypted content.
 type temporaryAuditRecord struct {
-	Time      time.Time `json:"time"`
-	UserID    int       `json:"user_id"`
-	Node      string    `json:"node"`
-	Transport string    `json:"transport"`
-	Host      string    `json:"host"`
-	Port      uint16    `json:"port"`
-	Phase     string    `json:"phase"`
-	Outcome   string    `json:"outcome"`
+	Time      time.Time                    `json:"time"`
+	UserID    int                          `json:"user_id"`
+	Node      string                       `json:"node"`
+	Transport string                       `json:"transport"`
+	Host      string                       `json:"host"`
+	Port      uint16                       `json:"port"`
+	Phase     string                       `json:"phase"`
+	Outcome   string                       `json:"outcome"`
+	Capture   *temporaryAuditCaptureRecord `json:"capture,omitempty"`
 }
 
 type temporaryAuditStatus struct {
@@ -67,17 +69,19 @@ type temporaryAuditStatus struct {
 }
 
 type temporaryAudit struct {
-	cfg      temporaryAuditConfig
-	scopes   map[string]map[int]struct{}
-	deadline time.Time
-	start    time.Time
-	queue    chan temporaryAuditRecord
-	done     chan struct{}
-	mu       sync.RWMutex
-	stopped  atomic.Bool
-	reason   string
-	dropped  atomic.Uint64
-	invalid  atomic.Uint64
+	cfg        temporaryAuditConfig
+	scopes     map[string]map[int]struct{}
+	deadline   time.Time
+	start      time.Time
+	queue      chan temporaryAuditRecord
+	done       chan struct{}
+	mu         sync.RWMutex
+	stopped    atomic.Bool
+	reason     string
+	dropped    atomic.Uint64
+	invalid    atomic.Uint64
+	flowSeq    atomic.Uint64
+	flowPrefix string
 }
 
 var temporaryAuditID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
@@ -140,6 +144,16 @@ func newTemporaryAudit(cfg temporaryAuditConfig, now time.Time) (*temporaryAudit
 			ids[id] = struct{}{}
 		}
 		a.scopes[scope.Tag] = ids
+	}
+	if cfg.Capture {
+		if cfg.Remote == nil {
+			return nil, errors.New("temporary capture requires remote-only storage")
+		}
+		var err error
+		a.flowPrefix, err = temporaryCapturePrefix()
+		if err != nil {
+			return nil, errors.New("temporary capture initialization failed")
+		}
 	}
 	if cfg.Remote != nil {
 		if cfg.OutputDir != "" {
@@ -354,12 +368,22 @@ func (a *temporaryAudit) wrap(tag string, auth *Authenticator, outbound server.O
 func (o *temporaryAuditOutbound) TCP(info *server.RequestInfo, addr string) (net.Conn, error) {
 	c, err := o.Outbound.TCP(info, addr)
 	o.record(info, addr, "tcp", "dial", err)
+	if c != nil && err == nil {
+		if flow := o.captureFlow(info, addr, "tcp"); flow != nil {
+			c = &temporaryCaptureTCP{Conn: c, flow: flow}
+		}
+	}
 	return c, err
 }
 
 func (o *temporaryAuditOutbound) UDP(info *server.RequestInfo, addr string) (server.UDPConn, error) {
 	c, err := o.Outbound.UDP(info, addr)
 	o.record(info, addr, "udp", "session", err)
+	if c != nil && err == nil {
+		if flow := o.captureFlow(info, addr, "udp"); flow != nil {
+			c = &temporaryCaptureUDP{UDPConn: c, flow: flow}
+		}
+	}
 	return c, err
 }
 

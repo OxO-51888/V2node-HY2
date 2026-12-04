@@ -7,12 +7,15 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,7 +39,31 @@ func (o auditRuntimePolicy) CheckUDP(info *server.RequestInfo, addr string) erro
 }
 
 func TestTemporaryAuditHY2Runtime(t *testing.T) {
+	runTemporaryAuditHY2Runtime(t, false)
+}
+
+func TestTemporaryAuditCaptureHY2Runtime(t *testing.T) {
+	runTemporaryAuditHY2Runtime(t, true)
+}
+
+func runTemporaryAuditHY2Runtime(t *testing.T, capture bool) {
 	cfg := auditTestConfig(t)
+	var captureMu sync.Mutex
+	var captured []temporaryAuditRecord
+	if capture {
+		cfg, _ = remoteAuditTest(t, func(w http.ResponseWriter, r *http.Request) {
+			var batch temporaryAuditBatch
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				t.Error(err)
+				return
+			}
+			captureMu.Lock()
+			captured = append(captured, batch.Records...)
+			captureMu.Unlock()
+			remoteAck(w, batch)
+		})
+		cfg.Capture = true
+	}
 	a, err := newTemporaryAudit(cfg, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +193,14 @@ func TestTemporaryAuditHY2Runtime(t *testing.T) {
 		c.Close()
 	}
 	a.close()
-	rows := readAuditTestRecords(t, cfg)
+	var rows []temporaryAuditRecord
+	if capture {
+		captureMu.Lock()
+		rows = append(rows, captured...)
+		captureMu.Unlock()
+	} else {
+		rows = readAuditTestRecords(t, cfg)
+	}
 	if len(rows) < 4 {
 		t.Fatalf("missing TCP/UDP target records: %+v", rows)
 	}
@@ -187,7 +221,22 @@ func TestTemporaryAuditHY2Runtime(t *testing.T) {
 			t.Fatalf("target not recorded: %s", addr)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, cfg.ID+".jsonl"))
+	var data []byte
+	if capture {
+		data, err = json.Marshal(rows)
+		var tcp, udp bool
+		for _, row := range rows {
+			if row.Capture != nil {
+				tcp = tcp || row.Capture.Kind == "tcp_chunk"
+				udp = udp || row.Capture.Kind == "udp_datagram"
+			}
+		}
+		if !tcp || !udp {
+			t.Fatal("real TCP/UDP samples missing")
+		}
+	} else {
+		data, err = os.ReadFile(filepath.Join(cfg.OutputDir, cfg.ID+".jsonl"))
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
