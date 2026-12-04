@@ -30,12 +30,13 @@ type temporaryAuditScope struct {
 }
 
 type temporaryAuditConfig struct {
-	ID        string                `json:"id"`
-	StartsAt  time.Time             `json:"starts_at"`
-	EndsAt    time.Time             `json:"ends_at"`
-	OutputDir string                `json:"output_dir"`
-	MaxBytes  int64                 `json:"max_bytes"`
-	Scopes    []temporaryAuditScope `json:"scopes"`
+	ID        string                      `json:"id"`
+	StartsAt  time.Time                   `json:"starts_at"`
+	EndsAt    time.Time                   `json:"ends_at"`
+	OutputDir string                      `json:"output_dir"`
+	MaxBytes  int64                       `json:"max_bytes"`
+	Scopes    []temporaryAuditScope       `json:"scopes"`
+	Remote    *temporaryAuditRemoteConfig `json:"remote,omitempty"`
 }
 
 // Records describe connection attempts, not page views or decrypted content.
@@ -117,7 +118,7 @@ func newTemporaryAudit(cfg temporaryAuditConfig, now time.Time) (*temporaryAudit
 	if !now.Before(cfg.EndsAt) {
 		return nil, nil // A restart never renews an expired audit.
 	}
-	if cfg.StartsAt.Sub(now) > 30*time.Minute || !filepath.IsAbs(cfg.OutputDir) ||
+	if cfg.StartsAt.Sub(now) > 30*time.Minute || (cfg.Remote == nil && !filepath.IsAbs(cfg.OutputDir)) ||
 		cfg.MaxBytes < 4096 || cfg.MaxBytes > temporaryAuditMaxBytes || len(cfg.Scopes) == 0 || len(cfg.Scopes) > 4 {
 		return nil, errors.New("invalid temporary audit limits")
 	}
@@ -139,6 +140,17 @@ func newTemporaryAudit(cfg temporaryAuditConfig, now time.Time) (*temporaryAudit
 			ids[id] = struct{}{}
 		}
 		a.scopes[scope.Tag] = ids
+	}
+	if cfg.Remote != nil {
+		if cfg.OutputDir != "" {
+			return nil, errors.New("remote audit must not have a local output directory")
+		}
+		client, err := cfg.Remote.client()
+		if err != nil {
+			return nil, err
+		}
+		go a.remoteLoop(client)
+		return a, nil
 	}
 	if err := os.MkdirAll(cfg.OutputDir, 0700); err != nil {
 		return nil, err
