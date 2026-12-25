@@ -115,7 +115,12 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool, devices *
 		case "users":
 			users := []map[string]any{}
 			if !(id == 1 && revoked.Load()) {
-				users = append(users, map[string]any{"id": id, "uuid": credential(id), "speed_limit": 0, "device_limit": 0})
+				limit := 0
+				if devices != nil && id <= 4 {
+					// Exercise the immediate last-slot report without waiting for a full period.
+					limit = 1
+				}
+				users = append(users, map[string]any{"id": id, "uuid": credential(id), "speed_limit": 0, "device_limit": limit})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"users": users})
 		case "state":

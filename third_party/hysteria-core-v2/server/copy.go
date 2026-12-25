@@ -18,33 +18,19 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-var uploadBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 2*copyBufferSize)
-		return &b
-	},
-}
-
 func copyBufferLog(dst io.Writer, src io.Reader, log func(n uint64) bool) error {
-	return copyWithPool(dst, src, log, &copyBufPool)
-}
-
-func copyWithPool(dst io.Writer, src io.Reader, log func(n uint64) bool, pool *sync.Pool) error {
-	bufp := pool.Get().(*[]byte)
+	bufp := copyBufPool.Get().(*[]byte)
 	buf := *bufp
-	defer pool.Put(bufp)
+	defer copyBufPool.Put(bufp)
 
 	for {
 		nr, er := src.Read(buf)
-		// Drain available QUIC data in one read, but retain the existing
-		// accounting and revocation boundary before each outbound write.
-		for start := 0; start < nr; start += copyBufferSize {
-			chunk := buf[start:min(start+copyBufferSize, nr)]
-			if !log(uint64(len(chunk))) {
+		if nr > 0 {
+			if !log(uint64(nr)) {
 				// Log returns false, which means that the client should be disconnected
 				return errDisconnect
 			}
-			_, ew := dst.Write(chunk)
+			_, ew := dst.Write(buf[0:nr])
 			if ew != nil {
 				return ew
 			}
@@ -71,13 +57,13 @@ func copyTwoWayEx(id string, serverRw, remoteRw io.ReadWriter, l TrafficLogger, 
 		})
 	}()
 	go func() {
-		errChan <- copyWithPool(remoteRw, serverRw, func(n uint64) bool {
+		errChan <- copyBufferLog(remoteRw, serverRw, func(n uint64) bool {
 			if stats != nil {
 				stats.LastActiveTime.Store(time.Now())
 				stats.Tx.Add(n)
 			}
 			return l.LogTraffic(id, n, 0)
-		}, &uploadBufPool)
+		})
 	}()
 	// Block until one of the two goroutines returns
 	return <-errChan

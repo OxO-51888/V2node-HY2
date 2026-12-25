@@ -215,27 +215,13 @@ func (e *udpSessionEntry) receiveLoop() {
 	msgBuf := make([]byte, protocol.MaxUDPSize)
 	// Reused for every packet, SendMessage does not keep it
 	msg := &protocol.UDPMessage{}
-	var burstStart time.Time
-	var replies int
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
 		if err != nil {
 			e.CloseWithErr(err)
 			return
 		}
-		now := time.Now()
-		e.Last.Set(now)
-		// Let the QUIC sender drain during dense reply bursts only.
-		if replies == 0 {
-			burstStart = now
-		}
-		replies++
-		if replies == 96 {
-			if now.Sub(burstStart) < time.Millisecond {
-				time.Sleep(150 * time.Microsecond)
-			}
-			replies = 0
-		}
+		e.Last.Set(time.Now())
 
 		if e.OriginalAddr != "" {
 			// Use the original address in the opposite direction,
@@ -265,9 +251,6 @@ func (e *udpSessionEntry) receiveLoop() {
 // fragmenting the message.
 func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 	err := io.SendMessage(buf, msg)
-	if err == nil {
-		return nil
-	}
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation

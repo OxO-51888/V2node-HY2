@@ -17,10 +17,17 @@ type deviceConn struct {
 	close  func()
 }
 
+type sourceRef struct {
+	count int
+	// Set while taking the request snapshot, not after its acknowledgement.
+	// A disconnect during an in-flight POST must schedule a correction.
+	submitted bool
+}
+
 type deviceSet struct {
 	uid        int
 	generation string
-	refs       map[netip.Addr]int
+	refs       map[netip.Addr]sourceRef
 	conns      map[*deviceConn]struct{}
 }
 
@@ -28,7 +35,7 @@ func (d *deviceSet) count(ip netip.Addr) int {
 	if d == nil {
 		return 0
 	}
-	return d.refs[ip]
+	return d.refs[ip].count
 }
 
 func (d *deviceSet) distinct() int {
@@ -38,13 +45,21 @@ func (d *deviceSet) distinct() int {
 	return len(d.refs)
 }
 
+func (d *deviceSet) add(ip netip.Addr) {
+	r := d.refs[ip]
+	r.count++
+	d.refs[ip] = r
+}
+
 func (d *deviceSet) drop(ip netip.Addr) bool {
-	d.refs[ip]--
-	if d.refs[ip] > 0 {
+	r := d.refs[ip]
+	r.count--
+	if r.count > 0 {
+		d.refs[ip] = r
 		return false
 	}
 	delete(d.refs, ip)
-	return true
+	return r.submitted
 }
 
 func (d *deviceSet) closeAll() {
@@ -93,15 +108,22 @@ func (l *Limiter) OpenDevice(tag, uuid string, uid int, remote func() net.Addr, 
 	if d == nil {
 		d = &deviceSet{
 			uid: uid, generation: panel.DeviceGeneration(uuid),
-			refs: make(map[netip.Addr]int), conns: make(map[*deviceConn]struct{}),
+			refs: make(map[netip.Addr]sourceRef), conns: make(map[*deviceConn]struct{}),
 		}
 		l.devices[key] = d
 	}
 	conn := &deviceConn{ip: ip, remote: remote, close: kick}
 	d.conns[conn] = struct{}{}
-	d.refs[ip]++
-	if d.refs[ip] == 1 {
-		l.notify()
+	d.add(ip)
+	// Ordinary additions share the regular heartbeat. Publish the last
+	// available slot promptly so peers can enforce the same limit.
+	if d.count(ip) == 1 {
+		if value, ok := l.UserLimitInfo.Load(key); ok {
+			limit := value.(*UserLimitInfo).DeviceLimit
+			if limit > 0 && d.distinct()+l.remoteDevices[uid] >= limit {
+				l.notify()
+			}
+		}
 	}
 	return func() {
 		l.stateMu.Lock()
@@ -129,8 +151,10 @@ func (l *Limiter) revokeLocked(key string) *deviceSet {
 		// revocation and UpdateUser installing the replacement credentials.
 		u.Revoked.Store(true)
 		l.deviceEpoch++
+		if l.devices[key] != nil || l.remoteDevices[u.UID] != 0 {
+			l.notify()
+		}
 		delete(l.remoteDevices, u.UID)
-		l.notify()
 	}
 	d := l.devices[key]
 	delete(l.devices, key)
@@ -161,11 +185,13 @@ func (l *Limiter) Snapshot() DeviceSnapshot {
 			if ip := sourceIP(conn.remote()); ip.IsValid() && ip != conn.ip {
 				d.drop(conn.ip)
 				conn.ip = ip
-				d.refs[ip]++
+				d.add(ip)
 			}
 		}
 		ips := make([]string, 0, len(d.refs))
-		for ip := range d.refs {
+		for ip, ref := range d.refs {
+			ref.submitted = true
+			d.refs[ip] = ref
 			ips = append(ips, ip.String())
 		}
 		sort.Strings(ips)

@@ -76,9 +76,13 @@ func (d *runtimeDevices) exercise(t *testing.T, connect func(int) hyclient.Clien
 		clients[id] = c
 		defer c.Close()
 	}
-	for id := 1; id <= 6; id++ {
+	for id := 1; id <= 4; id++ {
 		wait(id, 1, 2*time.Second)
 	}
+	// Both a v2 and a legacy panel must see ordinary connections by the
+	// first scheduled heartbeat, even without any application traffic.
+	wait(5, 1, 6*time.Second)
+	wait(6, 1, 2*time.Second)
 	dup := connect(1)
 	clients[1].Close()
 	if err := echo(dup); err != nil {

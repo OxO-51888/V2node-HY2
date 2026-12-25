@@ -97,6 +97,59 @@ func TestDeviceMigrationAndRemoteCount(t *testing.T) {
 	}
 }
 
+func TestDevicePeriodicAndUrgentReports(t *testing.T) {
+	Init()
+	const tag = "slot-timing"
+	users := []panel.UserInfo{{Id: 7, Uuid: "user", DeviceLimit: 4}, {Id: 8, Uuid: "idle"}}
+	l := AddLimiter("hysteria2", tag, users, nil)
+	defer DeleteLimiter(tag)
+	wake := func(want bool) {
+		t.Helper()
+		select {
+		case <-l.DeviceChanges():
+			if !want {
+				t.Fatal("ordinary change bypassed heartbeat")
+			}
+		default:
+			if want {
+				t.Fatal("slot change did not request a refresh")
+			}
+		}
+	}
+	open := func(n int) func() {
+		t.Helper()
+		end, ok := l.OpenDevice(tag, "user", 7, endpoint(fmt.Sprintf("192.0.2.%d", n)), func() {})
+		if !ok {
+			t.Fatal("admission failed")
+		}
+		return end
+	}
+	for range 1000 {
+		open(1)()
+	}
+	l.RevokeUser(tag + "|idle")
+	wake(false)
+	first, dup := open(1), open(1)
+	open(2)
+	open(3)
+	wake(false)
+	open(4)
+	wake(true)
+	inflight := l.Snapshot()
+	first()
+	wake(false)
+	dup()
+	wake(true)
+	l.RefreshDevices(inflight, map[int]int{7: 4})
+	open(5)
+	wake(true)
+	l.RevokeUser(tag + "|user")
+	wake(true)
+	if len(l.Snapshot().Users) != 0 {
+		t.Fatal("revocation retained live slots")
+	}
+}
+
 func TestDeviceConcurrentAdmission(t *testing.T) {
 	Init()
 	l := AddLimiter("hysteria2", "site", []panel.UserInfo{{Id: 1, Uuid: "u", DeviceLimit: 4}}, nil)
