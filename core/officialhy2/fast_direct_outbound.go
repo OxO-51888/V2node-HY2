@@ -3,6 +3,7 @@ package officialhy2
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -18,12 +19,19 @@ type fastDirectOutbound struct {
 
 type fastDirectUDPConn struct {
 	*net.UDPConn
-	lastWriteAddr atomic.Value
+	lastWriteAddr atomic.Pointer[cachedUDPAddrEx]
+	lastReply     atomic.Pointer[udpReplyPeer]
 }
 
 type cachedUDPAddrEx struct {
-	raw string
-	udp *net.UDPAddr
+	host string
+	port uint16
+	udp  *net.UDPAddr
+}
+
+type udpReplyPeer struct {
+	addr netip.AddrPort
+	text string
 }
 
 func newFastDirectOutbound() outbounds.PluggableOutbound {
@@ -45,6 +53,7 @@ func (d *fastDirectOutbound) UDP(_ *outbounds.AddrEx) (outbounds.UDPConn, error)
 	if err != nil {
 		return nil, err
 	}
+	prepareUDPReplyBuffer(conn)
 	return &fastDirectUDPConn{UDPConn: conn}, nil
 }
 
@@ -63,16 +72,30 @@ func (c *fastDirectUDPConn) ReadFrom(b []byte) (int, *outbounds.AddrEx, error) {
 	}, err
 }
 
+// The server needs a string, not an intermediate UDPAddr and AddrEx per packet.
+func (c *fastDirectUDPConn) readReply(b []byte) (int, string, error) {
+	n, peer, err := c.UDPConn.ReadFromUDPAddrPort(b)
+	if !peer.IsValid() {
+		return n, "", err
+	}
+	if last := c.lastReply.Load(); last != nil && last.addr == peer {
+		return n, last.text, err
+	}
+	// Match net.IP.String in ReadFrom, including IPv4 on dual-stack sockets.
+	text := netip.AddrPortFrom(peer.Addr().Unmap().WithZone(""), peer.Port()).String()
+	c.lastReply.Store(&udpReplyPeer{addr: peer, text: text})
+	return n, text, err
+}
+
 func (c *fastDirectUDPConn) WriteTo(b []byte, addr *outbounds.AddrEx) (int, error) {
-	raw := addr.String()
-	if cached, ok := c.lastWriteAddr.Load().(cachedUDPAddrEx); ok && cached.raw == raw {
+	if cached := c.lastWriteAddr.Load(); cached != nil && cached.port == addr.Port && cached.host == addr.Host {
 		return c.UDPConn.WriteToUDP(b, cached.udp)
 	}
 	udpAddr, err := resolveAddrExUDP(addr)
 	if err != nil {
 		return 0, err
 	}
-	c.lastWriteAddr.Store(cachedUDPAddrEx{raw: raw, udp: udpAddr})
+	c.lastWriteAddr.Store(&cachedUDPAddrEx{host: addr.Host, port: addr.Port, udp: udpAddr})
 	return c.UDPConn.WriteToUDP(b, udpAddr)
 }
 

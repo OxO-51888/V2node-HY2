@@ -15,6 +15,8 @@ type Task struct {
 	Name               string
 	Interval           time.Duration
 	Execute            func(context.Context) error
+	Wake               <-chan struct{}
+	Coalesce           time.Duration
 	Access             sync.RWMutex
 	ExecuteLock        sync.Mutex
 	Running            bool
@@ -60,6 +62,19 @@ func (t *Task) Start(first bool) error {
 		for {
 			select {
 			case <-timer.C:
+			case <-t.Wake:
+				// A fixed window batches changes without starving periodic work
+				// when connections churn continuously.
+				timer.Reset(t.Coalesce)
+				select {
+				case <-timer.C:
+				case <-stop:
+					return
+				}
+				select {
+				case <-t.Wake:
+				default:
+				}
 			case <-stop:
 				return
 			}

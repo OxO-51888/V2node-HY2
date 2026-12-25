@@ -1,6 +1,7 @@
 package officialhy2
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/OxO-51888/V2node-HY2/conf"
 	"github.com/OxO-51888/V2node-HY2/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
+	"github.com/apernet/quic-go"
 	log "github.com/sirupsen/logrus"
 	"go.uber.org/zap"
 )
@@ -39,8 +41,10 @@ type Node struct {
 }
 
 type Authenticator struct {
-	users map[string]int
-	mu    sync.RWMutex
+	tag     string
+	limiter *limiter.Limiter
+	users   map[string]int
+	mu      sync.RWMutex
 }
 
 func New(unlock *conf.UnlockConfig) (*Manager, error) {
@@ -65,6 +69,26 @@ func (a *Authenticator) Authenticate(_ net.Addr, auth string, _ uint64) (bool, s
 	return true, auth
 }
 
+func (a *Authenticator) AdmitConnection(c *quic.Conn, uuid string) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	uid, ok := a.users[uuid]
+	if !ok || c.Context().Err() != nil {
+		return false
+	}
+	if a.limiter == nil {
+		return a.tag == ""
+	}
+	release, ok := a.limiter.OpenDevice(a.tag, uuid, uid, c.RemoteAddr, func() {
+		_ = c.CloseWithError(0, "")
+	})
+	if !ok {
+		return false
+	}
+	context.AfterFunc(c.Context(), release)
+	return true
+}
+
 func (m *Manager) HasNode(tag string) bool {
 	m.mu.RLock()
 	_, ok := m.nodes[tag]
@@ -83,16 +107,9 @@ func (m *Manager) AddNode(tag string, info *panel.NodeInfo) error {
 
 	n := &Node{
 		tag:    tag,
-		auth:   &Authenticator{users: make(map[string]int)},
+		auth:   &Authenticator{tag: tag, limiter: limiterInfo, users: make(map[string]int)},
 		unlock: m.unlock,
-		events: &eventLogger{
-			tag:                  tag,
-			tagPrefix:            tagPrefix,
-			limiter:              limiterInfo,
-			logger:               m.logger,
-			limitCheckCacheTTL:   defaultLimitCheckCacheTTL,
-			limitCacheSweepEvery: defaultLimitCacheSweepEvery,
-		},
+		events: &eventLogger{logger: m.logger},
 		traffic: &trafficLogger{
 			tag:       tag,
 			tagPrefix: tagPrefix,

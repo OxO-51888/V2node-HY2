@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"time"
 
 	panel "github.com/OxO-51888/V2node-HY2/api/v2board"
 	log "github.com/sirupsen/logrus"
@@ -9,29 +10,14 @@ import (
 
 func (c *Controller) reportUserTrafficTask(ctx context.Context) error {
 	info := c.currentInfo()
-	reportMin, deviceMin := 0, 0
+	reportMin := 0
 	if info != nil && info.Common != nil && info.Common.BaseConfig != nil {
 		reportMin = info.Common.BaseConfig.NodeReportMinTraffic
-		deviceMin = info.Common.BaseConfig.DeviceOnlineMinTraffic
 	}
-	var traffic []panel.UserTraffic
 	stepCtx, cancel := panelRequestContext(ctx)
 	defer cancel()
 	err := c.apiClient.FlushTrafficLimit(stepCtx, func() ([]panel.UserTraffic, error) {
-		var err error
-		traffic, err = c.server.GetUserTrafficSlice(c.tag, reportMin)
-		if err == nil {
-			small := map[int]bool{}
-			for _, row := range traffic {
-				if row.Upload+row.Download < int64(deviceMin)*1000 {
-					small[row.UID] = true
-				}
-			}
-			c.onlineTrafficAccess.Lock()
-			c.onlineSmallTraffic = small
-			c.onlineTrafficAccess.Unlock()
-		}
-		return traffic, err
+		return c.server.GetUserTrafficSlice(c.tag, reportMin)
 	}, func(rows []panel.UserTraffic) error {
 		return c.server.CommitUserTrafficSlice(c.tag, rows)
 	}, c.revokeReportedUsers, 200)
@@ -42,38 +28,41 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) error {
 }
 
 func (c *Controller) reportHeartbeat(ctx context.Context) error {
-	devices, err := c.limiter.GetOnlineDevice()
-	if err != nil {
-		log.WithError(err).Warn("Read online devices failed")
-		return nil
-	}
-	c.onlineTrafficAccess.RLock()
-	small := c.onlineSmallTraffic
-	c.onlineTrafficAccess.RUnlock()
-	data := map[int][]string{}
-	if devices != nil {
-		for _, d := range *devices {
-			if !small[d.UID] {
-				data[d.UID] = append(data[d.UID], d.IP)
-			}
+	if err := c.syncDevices(ctx); err != nil && ctx.Err() == nil {
+		log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Online heartbeat unconfirmed")
+		// Back off on this node only. Never replay a saved request body.
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			c.limiter.RetryDevices()
 		}
 	}
-	stepCtx, cancel := panelRequestContext(ctx)
-	err = c.apiClient.ReportNodeOnlineUsers(stepCtx, &data)
+	return nil
+}
+
+func (c *Controller) syncDevices(ctx context.Context) error {
+	if c.apiClient.AliveVersion() == 0 {
+		step, cancel := panelRequestContext(ctx)
+		_, err := c.apiClient.GetUserAlive(step)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	snapshot := c.limiter.Snapshot()
+	step, cancel := panelRequestContext(ctx)
+	err := c.apiClient.ReportNodeOnlineUsers(step, snapshot.Users)
 	cancel()
 	if err != nil {
-		log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Online heartbeat unconfirmed")
+		return err
 	}
-	if hasPanelTaskBudget(ctx) {
-		stepCtx, cancel := panelRequestContext(ctx)
-		alive, err := c.apiClient.GetUserAlive(stepCtx)
-		cancel()
-		if err == nil && alive != nil {
-			c.limiter.UpdateAliveList(alive)
-		}
+	step, cancel = panelRequestContext(ctx)
+	alive, err := c.apiClient.GetUserAlive(step)
+	cancel()
+	if err == nil {
+		c.limiter.RefreshDevices(snapshot, alive)
 	}
-	// A transient reporting/storage failure must not terminate the recurring task.
-	return nil
+	return err
 }
 
 func (c *Controller) revokeReportedUsers(ids []int) error {

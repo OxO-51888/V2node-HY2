@@ -26,6 +26,7 @@ type Client struct {
 	APIHost                              string
 	NodeId                               int
 	cacheMu                              sync.Mutex
+	aliveVersion                         int
 	nodeEtag, userEtag, responseBodyHash string
 	outboxMu                             sync.Mutex
 	outboxPath                           string

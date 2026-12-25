@@ -79,26 +79,19 @@ func TestTrafficLoggerRevocationCachedConcurrentAndReadd(t *testing.T) {
 	}
 }
 
-func TestTrafficLoggerRejectsCachedOverLimitUser(t *testing.T) {
-	userLimit := &limiter.UserLimitInfo{}
-	limiterInfo := &limiter.Limiter{UserLimitInfo: &sync.Map{}}
-	limiterInfo.UserLimitInfo.Store("tag|uuid", userLimit)
-	logger := &trafficLogger{
-		tag:       "tag",
-		tagPrefix: "tag|",
-		limiter:   limiterInfo,
-		logger:    zap.NewNop(),
-		counter:   counter.NewTrafficCounter(),
+func TestRejectingNewSourceKeepsExistingTraffic(t *testing.T) {
+	limiter.Init()
+	users := []panel.UserInfo{{Id: 1, Uuid: "uuid", DeviceLimit: 1}}
+	l := limiter.AddLimiter("hysteria2", "tag", users, map[int]int{1: 1})
+	defer limiter.DeleteLimiter("tag")
+	logger := &trafficLogger{tag: "tag", limiter: l, logger: zap.NewNop(), counter: counter.NewTrafficCounter()}
+	if !logger.LogTraffic("uuid", 1, 1) {
+		t.Fatal("initial traffic rejected")
 	}
-
-	if ok := logger.LogTraffic("uuid", 1, 1); !ok {
-		t.Fatal("LogTraffic rejected user before limit")
+	if _, rejected := l.CheckLimit("tag|uuid", "192.0.2.2", true); !rejected {
+		t.Fatal("new source not rejected")
 	}
-	userLimit.OverLimit.Store(true)
-	if ok := logger.LogTraffic("uuid", 1, 1); ok {
-		t.Fatal("LogTraffic accepted over-limit user")
-	}
-	if userLimit.OverLimit.Load() {
-		t.Fatal("over-limit flag was not consumed")
+	if !logger.LogTraffic("uuid", 1, 1) || logger.counter.GetUpCount("uuid") != 2 {
+		t.Fatal("new source rejection affected an authorized stream")
 	}
 }

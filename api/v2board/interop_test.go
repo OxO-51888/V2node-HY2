@@ -64,12 +64,15 @@ func TestHY2PHPInteroperability(t *testing.T) {
 		t.Fatal("users", err)
 	}
 	c.CommitUsers(users)
-	users, err = c.GetUsers(ctx)
-	if err != nil || users != nil {
+	unchanged, err := c.GetUsers(ctx)
+	if err != nil || unchanged != nil {
 		t.Fatal("users conditional request", err)
 	}
-	online := map[int][]string{1: {"192.0.2.55"}}
-	if err = c.ReportNodeOnlineUsers(ctx, &online); err != nil {
+	if _, err = c.GetUserAlive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	online := map[int]OnlineDevices{1: {IPs: []string{"192.0.2.55"}, Generation: DeviceGeneration(users.Users[0].Uuid)}}
+	if err = c.ReportNodeOnlineUsers(ctx, online); err != nil {
 		t.Fatal(err)
 	}
 	alive, err := c.GetUserAlive(ctx)
@@ -116,8 +119,7 @@ func TestHY2PHPInteroperability(t *testing.T) {
 	if err != nil || users == nil || len(users.Users) != 0 {
 		t.Fatal("exhausted user remains", err)
 	}
-	online = map[int][]string{}
-	if err = c.ReportNodeOnlineUsers(ctx, &online); err != nil {
+	if err = c.ReportNodeOnlineUsers(ctx, map[int]OnlineDevices{}); err != nil {
 		t.Fatal(err)
 	}
 	alive, err = c.GetUserAlive(ctx)

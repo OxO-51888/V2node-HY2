@@ -56,6 +56,9 @@ func (a *fastOutboundAdapter) CheckUDP(info *server.RequestInfo, reqAddr string)
 }
 
 func (u *fastUDPConnAdapter) ReadFrom(b []byte) (int, string, error) {
+	if direct, ok := u.conn.(*fastDirectUDPConn); ok {
+		return direct.readReply(b)
+	}
 	n, addr, err := u.conn.ReadFrom(b)
 	if addr == nil {
 		return n, "", err

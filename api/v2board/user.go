@@ -2,14 +2,21 @@ package panel
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 )
 
-type OnlineUser struct {
-	UID int
-	IP  string
+type OnlineDevices struct {
+	IPs        []string `json:"ips"`
+	Generation string   `json:"generation"`
 }
+
+func DeviceGeneration(uuid string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(uuid)))
+}
+
 type UserInfo struct {
 	Id          int    `json:"id"`
 	Uuid        string `json:"uuid"`
@@ -79,24 +86,55 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		return nil, err
 	}
 	var data struct {
-		Alive map[int]int `json:"alive"`
+		Alive   map[int]*int   `json:"alive"`
+		Version jsontext.Value `json:"alive_version"`
 	}
 	if err = json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("decode alive: %w", err)
+		return nil, fmt.Errorf("invalid alive response")
 	}
 	if data.Alive == nil {
 		return nil, fmt.Errorf("missing alive object")
 	}
+	counts := make(map[int]int, len(data.Alive))
 	for uid, n := range data.Alive {
-		if uid <= 0 || n < 0 {
+		if uid <= 0 || n == nil || *n < 0 {
 			return nil, fmt.Errorf("invalid alive count")
 		}
+		counts[uid] = *n
 	}
-	return data.Alive, nil
+	version := 1
+	if data.Version != nil {
+		if string(data.Version) != "2" {
+			return nil, fmt.Errorf("unsupported alive version")
+		}
+		version = 2
+	}
+	c.cacheMu.Lock()
+	c.aliveVersion = version
+	c.cacheMu.Unlock()
+	return counts, nil
 }
 
-func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
-	body, err := json.Marshal(data)
+func (c *Client) AliveVersion() int {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	return c.aliveVersion
+}
+
+func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data map[int]OnlineDevices) error {
+	var payload any = data
+	switch c.AliveVersion() {
+	case 1:
+		legacy := make(map[int][]string, len(data))
+		for uid, d := range data {
+			legacy[uid] = d.IPs
+		}
+		payload = legacy
+	case 2:
+	default:
+		return fmt.Errorf("alive version not negotiated")
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}

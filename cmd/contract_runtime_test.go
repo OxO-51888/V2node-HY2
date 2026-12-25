@@ -47,18 +47,18 @@ func TestContractRuntimeChild(t *testing.T) {
 // Runs the real command, six controllers, QUIC listeners and echo traffic.
 // Every endpoint and database fixture is private to this test.
 func TestContractRuntimeProcess(t *testing.T) {
-	testContractRuntimeProcess(t, false, false)
+	testContractRuntimeProcess(t, false, false, nil)
 }
 
 func TestContractRuntimeIsolation(t *testing.T) {
-	testContractRuntimeProcess(t, true, false)
+	testContractRuntimeProcess(t, true, false, nil)
 }
 
 func TestContractRuntimePendingAdmission(t *testing.T) {
-	testContractRuntimeProcess(t, false, true)
+	testContractRuntimeProcess(t, false, true, nil)
 }
 
-func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
+func testContractRuntimeProcess(t *testing.T, isolation, pending bool, devices *runtimeDevices) {
 	dir := t.TempDir()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"fixture.invalid"}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
@@ -88,6 +88,12 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
 	sequences := map[int]uint64{}
 	digests := map[int]string{}
 	billed := map[int]int64{}
+	credential := func(id int) string {
+		if devices != nil && id == 1 && devices.rotate.Load() {
+			return "Rotated-01"
+		}
+		return fmt.Sprintf("user-%d", id)
+	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-V2node-Contract", "hy2-1")
 		w.Header().Set("Content-Type", "application/json")
@@ -109,7 +115,7 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
 		case "users":
 			users := []map[string]any{}
 			if !(id == 1 && revoked.Load()) {
-				users = append(users, map[string]any{"id": id, "uuid": fmt.Sprintf("user-%d", id), "speed_limit": 0, "device_limit": 0})
+				users = append(users, map[string]any{"id": id, "uuid": credential(id), "speed_limit": 0, "device_limit": 0})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"users": users})
 		case "state":
@@ -119,6 +125,10 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
 			billingMu.Unlock()
 			json.NewEncoder(w).Encode(map[string]any{"sequence": sequence, "digest": digest, "next": next})
 		case "alive":
+			if devices != nil {
+				devices.alive(t, id, w, r)
+				return
+			}
 			if r.Method == "POST" {
 				heartbeats.Add(1)
 				io.Copy(io.Discard, r.Body)
@@ -270,7 +280,7 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
 			deadline = time.Now().Add(55 * time.Second)
 		}
 		for {
-			c, _, e := hyclient.NewClient(&hyclient.Config{ServerAddr: addr, Auth: fmt.Sprintf("user-%d", id), TLSConfig: hyclient.TLSConfig{InsecureSkipVerify: true}})
+			c, _, e := hyclient.NewClient(&hyclient.Config{ServerAddr: addr, Auth: credential(id), TLSConfig: hyclient.TLSConfig{InsecureSkipVerify: true}})
 			if e == nil {
 				return c
 			}
@@ -299,6 +309,11 @@ func testContractRuntimeProcess(t *testing.T, isolation, pending bool) {
 		return e
 	}
 	start()
+	if devices != nil {
+		devices.exercise(t, connect, echo)
+		stop()
+		return
+	}
 	if pending {
 		checkMarker := func(ready bool) {
 			t.Helper()

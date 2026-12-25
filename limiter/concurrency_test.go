@@ -28,7 +28,7 @@ func TestLimiterConcurrentStateAndRevocation(t *testing.T) {
 				case 0:
 					l.CheckLimit("test|user", "192.0.2.1", true)
 				case 1:
-					l.GetOnlineDevice()
+					l.Snapshot()
 				case 2:
 					m := map[int]int{1: i % 4}
 					l.UpdateAliveList(m)

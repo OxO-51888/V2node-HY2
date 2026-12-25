@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -40,7 +41,15 @@ func init() {
 	command.AddCommand(&serverCommand)
 }
 
+func applyServerGCDefault() {
+	// Go already applies an explicit GOGC (including "off") at process startup.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(200)
+	}
+}
+
 func serverHandle(_ *cobra.Command, _ []string) {
+	applyServerGCDefault()
 	showVersion()
 	c := conf.New()
 	err := c.LoadFromPath(config)

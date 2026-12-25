@@ -3,7 +3,7 @@ package limiter
 import (
 	"errors"
 	"maps"
-	"strings"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,14 +22,15 @@ func Init() {
 
 type Limiter struct {
 	stateMu       sync.Mutex
-	Nodetype      string         // Node type, e.g. "v2ray", "trojan", "shadowsocks"
-	SpeedLimit    int            // Node speed limit in Mbps
-	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: Ip, value: Uid
+	Nodetype      string // Node type, e.g. "v2ray", "trojan", "shadowsocks"
+	SpeedLimit    int    // Node speed limit in Mbps
+	devices       map[string]*deviceSet
+	changed       chan struct{}
+	deviceEpoch   uint64
 	UUIDtoUID     map[string]int // Key: UUID, value: Uid
 	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
 	SpeedLimiter  *sync.Map      // key: TagUUID, value: *DynamicBucket
-	AliveList     map[int]int    // Key: Uid, value: alive_ip
+	remoteDevices map[int]int    // Panel total less this node's acknowledged addresses
 }
 
 type UserLimitInfo struct {
@@ -38,18 +39,17 @@ type UserLimitInfo struct {
 	DeviceLimit       int
 	DynamicSpeedLimit int
 	ExpireTime        int64
-	OverLimit         atomic.Bool
 	Revoked           atomic.Bool
 }
 
 func AddLimiter(nodetype string, tag string, users []panel.UserInfo, aliveList map[int]int) *Limiter {
 	l := &Limiter{
 		Nodetype:      nodetype,
-		UserOnlineIP:  new(sync.Map),
+		devices:       make(map[string]*deviceSet),
+		changed:       make(chan struct{}, 1),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
-		AliveList:     maps.Clone(aliveList),
-		OldUserOnline: new(sync.Map),
+		remoteDevices: maps.Clone(aliveList),
 	}
 	uuidmap := make(map[string]int)
 	for i := range users {
@@ -89,14 +89,21 @@ func DeleteLimiter(tag string) {
 
 func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel.UserInfo, modified []panel.UserInfo) {
 	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
+	var retired []*deviceSet
+	defer func() {
+		l.stateMu.Unlock()
+		for _, d := range retired {
+			d.closeAll()
+		}
+	}()
 	for i := range deleted {
-		l.RevokeUser(format.UserTag(tag, deleted[i].Uuid))
+		if d := l.revokeLocked(format.UserTag(tag, deleted[i].Uuid)); d != nil {
+			retired = append(retired, d)
+		}
 		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
 		delete(l.UUIDtoUID, deleted[i].Uuid)
-		delete(l.AliveList, deleted[i].Id)
+		delete(l.remoteDevices, deleted[i].Id)
 	}
 	for i := range modified {
 		if v, ok := l.UserLimitInfo.Load(format.UserTag(tag, modified[i].Uuid)); ok {
@@ -150,9 +157,11 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
 	l.stateMu.Lock()
 	defer l.stateMu.Unlock()
-	// check if ipv4 mapped ipv6
-	ip = strings.TrimPrefix(ip, "::ffff:")
+	addr, _ := netip.ParseAddr(ip)
+	return l.checkLimitLocked(taguuid, addr.Unmap())
+}
 
+func (l *Limiter) checkLimitLocked(taguuid string, ip netip.Addr) (*rate.DynamicBucket, bool) {
 	// check and gen speed limit Bucket
 	nodeLimit := l.SpeedLimit
 	userLimit := 0
@@ -175,38 +184,10 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (Dynam
 	} else {
 		return nil, true
 	}
-	if noUDPsource || l.Nodetype == "hysteria2" || l.Nodetype == "tuic" {
-		// Store online user for device limit
-		newipMap := new(sync.Map)
-		newipMap.Store(ip, uid)
-		aliveIp := l.AliveList[uid]
-		// If any device is online
-		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
-			oldipMap := v.(*sync.Map)
-			// If this is a new ip
-			if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
-				if v, loaded := l.OldUserOnline.Load(ip); loaded {
-					if v.(int) == uid {
-						l.OldUserOnline.Delete(ip)
-					}
-				} else if deviceLimit > 0 {
-					if deviceLimit <= aliveIp {
-						oldipMap.Delete(ip)
-						return nil, true
-					}
-				}
-			}
-		} else if v, ok := l.OldUserOnline.Load(ip); ok {
-			if v.(int) == uid {
-				l.OldUserOnline.Delete(ip)
-			}
-		} else {
-			if deviceLimit > 0 {
-				if deviceLimit <= aliveIp {
-					l.UserOnlineIP.Delete(taguuid)
-					return nil, true
-				}
-			}
+	if deviceLimit > 0 {
+		d := l.devices[taguuid]
+		if !ip.IsValid() || (d.count(ip) == 0 && l.remoteDevices[uid] >= deviceLimit-d.distinct()) {
+			return nil, true
 		}
 	}
 
@@ -224,42 +205,8 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (Dynam
 	}
 }
 
-func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
-	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
-	var onlineUser []panel.OnlineUser
-	l.OldUserOnline = new(sync.Map)
-	l.UserOnlineIP.Range(func(key, value interface{}) bool {
-		taguuid := key.(string)
-		ipMap := value.(*sync.Map)
-		ipMap.Range(func(key, value interface{}) bool {
-			uid := value.(int)
-			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
-			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
-			return true
-		})
-		l.UserOnlineIP.Delete(taguuid) // Reset online device
-		return true
-	})
-
-	return &onlineUser, nil
-}
-
 func (l *Limiter) UpdateAliveList(alive map[int]int) {
 	l.stateMu.Lock()
 	defer l.stateMu.Unlock()
-	l.AliveList = maps.Clone(alive)
-}
-
-// Cached traffic callbacks must observe revocation even after the map entry is removed.
-func (l *Limiter) RevokeUser(taguuid string) {
-	if value, ok := l.UserLimitInfo.Load(taguuid); ok {
-		value.(*UserLimitInfo).Revoked.Store(true)
-	}
-}
-
-type UserIpList struct {
-	Uid    int      `json:"Uid"`
-	IpList []string `json:"Ips"`
+	l.remoteDevices = maps.Clone(alive)
 }

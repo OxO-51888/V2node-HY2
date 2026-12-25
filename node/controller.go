@@ -32,8 +32,6 @@ type Controller struct {
 	syncUsersAccess         sync.Mutex
 	userFetchAccess         sync.Mutex
 	userGeneration          uint64
-	onlineTrafficAccess     sync.RWMutex
-	onlineSmallTraffic      map[int]bool
 	closeAccess             sync.Mutex
 	closed                  bool
 	infoAccess              sync.RWMutex
@@ -221,6 +219,13 @@ func (c *Controller) CloseContext(ctx context.Context) error {
 	err := c.server.DelNode(c.tag)
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)
+	}
+	// All writers have stopped and the listener is closed. Do not retain
+	// stale slots through a restart, or hold shutdown hostage to a failed site.
+	if !c.awaitingAdmission && c.apiClient.AliveVersion() != 0 {
+		final, cancel := context.WithTimeout(ctx, time.Second)
+		_ = c.apiClient.ReportNodeOnlineUsers(final, map[int]panel.OnlineDevices{})
+		cancel()
 	}
 	limiter.DeleteLimiter(c.tag)
 	c.closed = true

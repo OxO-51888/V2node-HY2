@@ -204,6 +204,13 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		authReq := protocol.AuthRequestFromHeader(r.Header)
 		actualTx := selectServerTxForCongestion(authReq.Rx, h.config.BandwidthConfig)
 		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
+		// Reserve the source once per authenticated connection, before any
+		// stream or datagram can be forwarded. Repeated auth uses authID above.
+		if guard, guarded := h.config.Authenticator.(interface {
+			AdmitConnection(*quic.Conn, string) bool
+		}); ok && guarded {
+			ok = guard.AdmitConnection(h.conn, id)
+		}
 		if ok {
 			if shouldUseBrutal(h.config.IgnoreClientBandwidth, actualTx, h.config.BandwidthConfig) {
 				congestion.UseBrutal(h.conn, actualTx, h.config.BandwidthConfig.DisableLossCompensation)

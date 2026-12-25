@@ -6,9 +6,42 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
+
+const udpReplyBufferTarget = 2048 << 10
+
+// Some network namespaces hide rmem_max. SO_RCVBUF still obeys the kernel cap.
+var udpReplyBufferLimit = sync.OnceValue(func() int {
+	b, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if err != nil {
+		return udpReplyBufferTarget / 2
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return n
+})
+
+func prepareUDPReplyBuffer(conn *net.UDPConn) {
+	before, err := udpReceiveBufferSize(conn)
+	if err != nil {
+		return
+	}
+	if request := replyBufferRequest(before, udpReplyBufferLimit()); request > 0 {
+		// A buffer restriction must not disable UDP forwarding.
+		_ = conn.SetReadBuffer(request)
+	}
+}
+
+func replyBufferRequest(current, limit int) int {
+	// Linux doubles SO_RCVBUF; leave larger defaults and unknown limits alone.
+	request := min(udpReplyBufferTarget/2, limit)
+	if current <= 0 || request <= 0 || request*2 <= current {
+		return 0
+	}
+	return request
+}
 
 func udpReceiveBufferSize(conn *net.UDPConn) (int, error) {
 	raw, err := conn.SyscallConn()

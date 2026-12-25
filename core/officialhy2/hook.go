@@ -35,9 +35,6 @@ func (h *trafficLogger) LogTraffic(id string, tx, rx uint64) bool {
 	if user == nil || user.limit == nil || user.limit.Revoked.Load() {
 		return false
 	}
-	if user.limit.OverLimit.Swap(false) {
-		return false
-	}
 	if rx > 0 {
 		user.storage.DownCounter.Add(int64(rx))
 	}

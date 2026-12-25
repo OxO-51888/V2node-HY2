@@ -44,7 +44,11 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
-	_ = c.heartbeatPeriodic.Start(false)
+	if c.limiter != nil {
+		c.heartbeatPeriodic.Wake = c.limiter.DeviceChanges()
+		c.heartbeatPeriodic.Coalesce = 350 * time.Millisecond
+		_ = c.heartbeatPeriodic.Start(true)
+	}
 	if node.Security == panel.Tls {
 		switch c.info.Common.CertInfo.CertMode {
 		case "none", "", "file", "self", "remote":
